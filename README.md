@@ -26,7 +26,7 @@
 ## Download & Install
 
 - **Direct Download:** [**Sentor.dmg**](https://github.com/berkaroon/sentor/raw/main/dist/Sentor.dmg) (`3.4 MB`)
-- **SHA-256:** `63173019c2b191060ef48ad7f53e2d43ed19ab4e6d9b0f90fa11a0fadbf37c41`
+- **SHA-256:** `0ff486730168210be7af39a475a3f1b7340043e8003384ca7ca5b24e19d76c45`
 
 ### Installation Steps
 1. Open **`Sentor.dmg`** and drag **Sentor.app** into your **Applications** folder.

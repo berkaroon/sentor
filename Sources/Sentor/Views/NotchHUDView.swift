@@ -322,6 +322,7 @@ struct NotchHUDContentView: View {
     private var statusTitle: String {
         if store.isCancelling { return lang == .tr ? "İptal ediliyor" : "Cancelling" }
         if store.isPaused { return lang == .tr ? "Duraklatıldı" : "Paused" }
+        if store.activeTelemetry?.isVerifying == true { return lang == .tr ? "Doğrulanıyor" : "Verifying" }
         return store.activeJob?.mode.title(lang) ?? (lang == .tr ? "Sentor hazır" : "Sentor ready")
     }
 

@@ -13,6 +13,7 @@ struct TransferTelemetry {
     var bytesTotal: Int64 = 0
     var etaText: String = "--:--"
     var currentFile: String = ""
+    var isVerifying: Bool = false
     var diffs: [FileDiffItem] = []
 
     var bytesDoneText: String { TransferEngine.formatBytes(bytesDone) }
@@ -25,8 +26,27 @@ final class TransferControl: @unchecked Sendable {
     private let skippedLock = NSLock()
     private var _isCancelled = false
     private var _isPaused = false
+    private var _externalPauseDepth = 0
+    private var _pausedStart: TimeInterval?
+    private var _accumulatedPaused: TimeInterval = 0
     private var applyAllAction: FileConflictAction?
     private var _skippedPaths: Set<String> = []
+
+    private static func monotonicNow() -> TimeInterval {
+        Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000.0
+    }
+
+    private func updatePauseIntervalLocked(now: TimeInterval) {
+        let pausedNow = _isPaused || (_externalPauseDepth > 0)
+        if pausedNow {
+            if _pausedStart == nil {
+                _pausedStart = now
+            }
+        } else if let start = _pausedStart {
+            _accumulatedPaused += max(0, now - start)
+            _pausedStart = nil
+        }
+    }
 
     var isCancelled: Bool {
         lock.lock(); defer { lock.unlock() }
@@ -38,12 +58,45 @@ final class TransferControl: @unchecked Sendable {
         return _isPaused
     }
 
+    var totalPausedDuration: TimeInterval {
+        lock.lock()
+        var total = _accumulatedPaused
+        if let start = _pausedStart {
+            total += max(0, Self.monotonicNow() - start)
+        }
+        lock.unlock()
+        return total
+    }
+
     func cancel() {
-        lock.lock(); _isCancelled = true; _isPaused = false; lock.unlock()
+        lock.lock()
+        _isCancelled = true
+        _isPaused = false
+        updatePauseIntervalLocked(now: Self.monotonicNow())
+        lock.unlock()
     }
 
     func setPaused(_ paused: Bool) {
-        lock.lock(); _isPaused = paused; lock.unlock()
+        lock.lock()
+        _isPaused = paused
+        updatePauseIntervalLocked(now: Self.monotonicNow())
+        lock.unlock()
+    }
+
+    func beginPause() {
+        lock.lock()
+        _externalPauseDepth += 1
+        updatePauseIntervalLocked(now: Self.monotonicNow())
+        lock.unlock()
+    }
+
+    func endPause() {
+        lock.lock()
+        if _externalPauseDepth > 0 {
+            _externalPauseDepth -= 1
+        }
+        updatePauseIntervalLocked(now: Self.monotonicNow())
+        lock.unlock()
     }
 
     func waitIfPaused() -> Bool {
@@ -60,7 +113,9 @@ final class TransferControl: @unchecked Sendable {
         if isCancelled { return .cancel }
         if let preset = applyAllAction { return preset }
         guard let handler else { return .overwrite }
+        beginPause()
         let decision = handler(info)
+        endPause()
         if decision.applyToAll && decision.action != .cancel {
             applyAllAction = decision.action
         }
@@ -559,31 +614,103 @@ final class TransferEngine {
         return ScanResult(isSingleFile: false, entries: entries, dirs: dirs, totalBytes: totalBytes)
     }
 
+    static func formatETA(seconds: Int) -> String {
+        let sec = max(0, seconds)
+        if sec >= 3600 {
+            return String(format: "%02d:%02d:%02d", sec / 3600, (sec % 3600) / 60, sec % 60)
+        }
+        return String(format: "%02d:%02d", sec / 60, sec % 60)
+    }
+
     // MARK: - Throttled Telemetry State
-    private final class ProgressAggregator: @unchecked Sendable {
+    final class ProgressAggregator: @unchecked Sendable {
         private let lock = NSLock()
         private var telemetry: TransferTelemetry
-        private let startTime: Date
-        private var lastEmitTime: CFAbsoluteTime = 0
+        private let verifyEnabled: Bool
+        private weak var control: TransferControl?
+        private let clock: () -> TimeInterval
+        private let startTime: TimeInterval
+        private let initialControlPaused: TimeInterval
+        private var localPauseDepth: Int = 0
+        private var localPauseStart: TimeInterval?
+        private var localAccumulatedPaused: TimeInterval = 0
+        private var lastEmitTime: TimeInterval = -1
         private let onProgress: (TransferTelemetry) -> Void
 
-        init(filesTotal: Int, bytesTotal: Int64, onProgress: @escaping (TransferTelemetry) -> Void) {
+        // Actual disk I/O counters (excludes skipped files)
+        private var actualIOBytes: Int64 = 0
+        private var actualIOFiles: Int = 0
+
+        // Layer 2 verification counters
+        private var verifyBytesDone: Int64 = 0
+        private var verifyBytesTotal: Int64 = 0
+        private var verifyActualIOBytes: Int64 = 0
+        private var verifyFilesChecked: Int = 0
+        private var verifyFilesTotal: Int = 0
+
+        // Phase-scoped sliding-window + EWMA throughput estimator (on active elapsed axis)
+        private var firstIOActiveTime: TimeInterval?
+        private var samples: [(t: TimeInterval, bytes: Int64)] = []
+        private var ewmaBytesPerSec: Double?
+        private var lastEwmaUpdateT: TimeInterval = 0
+
+        private static func monotonicNow() -> TimeInterval {
+            Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000.0
+        }
+
+        init(
+            filesTotal: Int,
+            bytesTotal: Int64,
+            verifyEnabled: Bool = false,
+            control: TransferControl? = nil,
+            clock: (() -> TimeInterval)? = nil,
+            onProgress: @escaping (TransferTelemetry) -> Void
+        ) {
             self.telemetry = TransferTelemetry(filesTotal: filesTotal, bytesTotal: bytesTotal)
-            self.startTime = Date()
+            self.verifyEnabled = verifyEnabled
+            self.control = control
+            let clk = clock ?? Self.monotonicNow
+            self.clock = clk
+            self.startTime = clk()
+            self.initialControlPaused = control?.totalPausedDuration ?? 0
             self.onProgress = onProgress
+        }
+
+        func beginPause() {
+            lock.lock()
+            localPauseDepth += 1
+            if localPauseDepth == 1 && localPauseStart == nil {
+                localPauseStart = clock()
+            }
+            lock.unlock()
+        }
+
+        func endPause() {
+            lock.lock()
+            if localPauseDepth > 0 {
+                localPauseDepth -= 1
+            }
+            if localPauseDepth == 0, let start = localPauseStart {
+                localAccumulatedPaused += max(0, clock() - start)
+                localPauseStart = nil
+            }
+            lock.unlock()
         }
 
         func add(bytes: Int64, files: Int, currentFile: String) {
             lock.lock()
-            telemetry.bytesDone += bytes
-            telemetry.filesDone += files
+            telemetry.bytesDone = max(0, telemetry.bytesDone + bytes)
+            telemetry.filesDone = max(0, telemetry.filesDone + files)
+            actualIOBytes = max(0, actualIOBytes + bytes)
+            actualIOFiles = max(0, actualIOFiles + files)
             telemetry.currentFile = currentFile
-            let now = CFAbsoluteTimeGetCurrent()
-            let shouldEmit = (now - lastEmitTime) >= 0.08
+            let now = clock()
+            let hitCompletion = (files > 0 && telemetry.filesDone >= telemetry.filesTotal)
+            let shouldEmit = lastEmitTime < 0 || (now - lastEmitTime) >= 0.08 || hitCompletion
             if shouldEmit {
                 lastEmitTime = now
-                updateRatesLocked()
-                let snap = telemetry
+                updateRatesLocked(now: now)
+                let snap = snapshotLocked()
                 lock.unlock()
                 onProgress(snap)
             } else {
@@ -591,14 +718,86 @@ final class TransferEngine {
             }
         }
 
-        func reportVerifyProgress(checked: Int, total: Int) {
+        func addSkipped(bytes: Int64, files: Int, currentFile: String) {
             lock.lock()
-            telemetry.currentFile = "Double-Check verifying: \(checked)/\(total) files"
-            let now = CFAbsoluteTimeGetCurrent()
-            let shouldEmit = (now - lastEmitTime) >= 0.08 || checked == total
+            telemetry.bytesDone = max(0, telemetry.bytesDone + bytes)
+            telemetry.filesDone = max(0, telemetry.filesDone + files)
+            telemetry.currentFile = currentFile
+            let now = clock()
+            let hitCompletion = (files > 0 && telemetry.filesDone >= telemetry.filesTotal)
+            let shouldEmit = lastEmitTime < 0 || (now - lastEmitTime) >= 0.08 || hitCompletion
             if shouldEmit {
                 lastEmitTime = now
-                let snap = telemetry
+                updateRatesLocked(now: now)
+                let snap = snapshotLocked()
+                lock.unlock()
+                onProgress(snap)
+            } else {
+                lock.unlock()
+            }
+        }
+
+        func reportRepair(currentFile: String) {
+            lock.lock()
+            telemetry.currentFile = "Repairing: \(currentFile)"
+            let now = clock()
+            if lastEmitTime < 0 || (now - lastEmitTime) >= 0.08 {
+                lastEmitTime = now
+                let snap = snapshotLocked()
+                lock.unlock()
+                onProgress(snap)
+            } else {
+                lock.unlock()
+            }
+        }
+
+        func beginVerification(totalBytes: Int64, totalFiles: Int) {
+            lock.lock()
+            telemetry.isVerifying = true
+            telemetry.bytesDone = telemetry.bytesTotal
+            telemetry.filesDone = telemetry.filesTotal
+            verifyBytesDone = 0
+            verifyBytesTotal = max(0, totalBytes)
+            verifyActualIOBytes = 0
+            verifyFilesChecked = 0
+            verifyFilesTotal = max(0, totalFiles)
+            firstIOActiveTime = nil
+            samples = []
+            ewmaBytesPerSec = nil
+            lastEwmaUpdateT = 0
+            telemetry.etaText = "--:--"
+            telemetry.currentFile = "Double-Check verifying: 0/\(verifyFilesTotal) files"
+            let now = clock()
+            lastEmitTime = now
+            updateRatesLocked(now: now)
+            let snap = snapshotLocked()
+            lock.unlock()
+            onProgress(snap)
+        }
+
+        func addVerifyProgress(bytes: Int64, checkedFiles: Int, totalFiles: Int, currentFile: String) {
+            lock.lock()
+            telemetry.isVerifying = true
+            if bytes > 0 {
+                verifyBytesDone += bytes
+                verifyActualIOBytes += bytes
+            }
+            if checkedFiles >= 0 {
+                verifyFilesChecked = max(verifyFilesChecked, checkedFiles)
+            }
+            verifyFilesTotal = max(verifyFilesTotal, totalFiles)
+            if !currentFile.isEmpty {
+                telemetry.currentFile = "Double-Check verifying: \(verifyFilesChecked)/\(verifyFilesTotal) · \(currentFile)"
+            } else {
+                telemetry.currentFile = "Double-Check verifying: \(verifyFilesChecked)/\(verifyFilesTotal) files"
+            }
+            let now = clock()
+            let hitEnd = (checkedFiles >= 0 && verifyFilesChecked >= verifyFilesTotal)
+            let shouldEmit = lastEmitTime < 0 || (now - lastEmitTime) >= 0.08 || hitEnd
+            if shouldEmit {
+                lastEmitTime = now
+                updateRatesLocked(now: now)
+                let snap = snapshotLocked()
                 lock.unlock()
                 onProgress(snap)
             } else {
@@ -608,35 +807,161 @@ final class TransferEngine {
 
         func finish(statusText: String) -> TransferTelemetry {
             lock.lock()
-            updateRatesLocked()
+            let now = clock()
+            updateRatesLocked(now: now)
+            if telemetry.speedMBps > 0 {
+                telemetry.peakMBps = max(telemetry.peakMBps, telemetry.speedMBps)
+            }
+            telemetry.isVerifying = false
             telemetry.progress = 1.0
             telemetry.etaText = "00:00"
             telemetry.currentFile = statusText
-            let snap = telemetry
+            let snap = snapshotLocked()
             lock.unlock()
             onProgress(snap)
             return snap
         }
 
-        private func updateRatesLocked() {
-            let elapsed = max(0.05, Date().timeIntervalSince(startTime))
-            let mbps = (Double(telemetry.bytesDone) / (1024.0 * 1024.0)) / elapsed
+        private func activeElapsedLocked(now: TimeInterval) -> TimeInterval {
+            let controlPaused = max(0, (control?.totalPausedDuration ?? 0) - initialControlPaused)
+            var localPaused = localAccumulatedPaused
+            if let start = localPauseStart {
+                localPaused += max(0, now - start)
+            }
+            return max(0, (now - startTime) - controlPaused - localPaused)
+        }
+
+        private func updateThroughputSampleLocked(activeElapsed: TimeInterval, phaseBytes: Int64) {
+            if phaseBytes > 0 && firstIOActiveTime == nil {
+                firstIOActiveTime = activeElapsed
+            }
+            guard let ioStart = firstIOActiveTime else { return }
+            let t = max(0, activeElapsed - ioStart)
+            if samples.isEmpty {
+                samples.append((0, 0))
+            }
+            if phaseBytes < samples.last!.bytes {
+                samples = [(t, phaseBytes)]
+                ewmaBytesPerSec = nil
+                lastEwmaUpdateT = t
+                return
+            }
+            if t - samples.last!.t >= 0.05 {
+                samples.append((t, phaseBytes))
+            } else {
+                samples[samples.count - 1].bytes = phaseBytes
+            }
+            let cutoff = t - 3.0
+            while samples.count >= 2 && samples[1].t <= cutoff {
+                samples.removeFirst()
+            }
+            let dt = samples.last!.t - samples.first!.t
+            let dBytes = samples.last!.bytes - samples.first!.bytes
+            if dt >= 0.25 && dBytes >= 0 {
+                let windowRate = Double(dBytes) / dt
+                if let prev = ewmaBytesPerSec {
+                    let dtStep = max(0.05, t - lastEwmaUpdateT)
+                    let alpha = min(0.45, dtStep / 1.2)
+                    ewmaBytesPerSec = alpha * windowRate + (1.0 - alpha) * prev
+                } else {
+                    ewmaBytesPerSec = windowRate
+                }
+                lastEwmaUpdateT = t
+            }
+        }
+
+        private func updateRatesLocked(now: TimeInterval) {
+            let activeElapsed = activeElapsedLocked(now: now)
+            let phaseBytes = telemetry.isVerifying ? verifyActualIOBytes : actualIOBytes
+            updateThroughputSampleLocked(activeElapsed: activeElapsed, phaseBytes: phaseBytes)
+
+            let ioElapsed = firstIOActiveTime.map { max(0, activeElapsed - $0) } ?? 0
+            let effectiveBytesPerSec: Double
+            if phaseBytes <= 0 {
+                effectiveBytesPerSec = 0
+            } else if let ewma = ewmaBytesPerSec {
+                effectiveBytesPerSec = ewma
+            } else if ioElapsed >= 0.5 {
+                effectiveBytesPerSec = Double(phaseBytes) / ioElapsed
+            } else if ioElapsed >= 0.05 {
+                effectiveBytesPerSec = Double(phaseBytes) / ioElapsed
+            } else {
+                effectiveBytesPerSec = 0
+            }
+
+            let mbps = effectiveBytesPerSec / (1024.0 * 1024.0)
             telemetry.speedMBps = mbps
-            if elapsed >= 0.25 {
+            if ioElapsed >= 0.6 && mbps > 0 {
                 telemetry.peakMBps = max(telemetry.peakMBps, mbps)
             }
-            telemetry.filesPerSec = Int(Double(telemetry.filesDone) / elapsed)
-            if telemetry.bytesTotal > 0 {
-                telemetry.progress = min(1.0, Double(telemetry.bytesDone) / Double(telemetry.bytesTotal))
-                let remainingBytes = max(0, telemetry.bytesTotal - telemetry.bytesDone)
-                let bytesPerSec = Double(telemetry.bytesDone) / elapsed
-                if bytesPerSec > 0 {
-                    let sec = Int(Double(remainingBytes) / bytesPerSec)
-                    telemetry.etaText = String(format: "%02d:%02d", sec / 60, sec % 60)
+
+            let activeDenom = max(0.05, activeElapsed)
+            telemetry.filesPerSec = telemetry.isVerifying
+                ? Int(Double(verifyFilesChecked) / max(0.05, ioElapsed))
+                : Int(Double(actualIOFiles) / activeDenom)
+
+            if telemetry.isVerifying {
+                let clampedVerifyDone = min(verifyBytesDone, verifyBytesTotal)
+                let vFraction: Double
+                if verifyBytesTotal > 0 {
+                    vFraction = min(1.0, max(0.0, Double(clampedVerifyDone) / Double(verifyBytesTotal)))
+                } else {
+                    vFraction = verifyFilesTotal > 0
+                        ? min(1.0, max(0.0, Double(verifyFilesChecked) / Double(verifyFilesTotal)))
+                        : 1.0
+                }
+                telemetry.progress = min(0.995, 0.90 + vFraction * 0.095)
+
+                let remainingBytes = max(0, verifyBytesTotal - clampedVerifyDone)
+                let stillVerifying = remainingBytes > 0 || verifyFilesChecked < verifyFilesTotal
+                if ioElapsed < 0.6 || phaseBytes <= 0 || effectiveBytesPerSec <= 0 || !stillVerifying {
+                    telemetry.etaText = "--:--"
+                } else {
+                    let sec = max(1, Int(ceil(Double(remainingBytes) / effectiveBytesPerSec)))
+                    telemetry.etaText = TransferEngine.formatETA(seconds: sec)
                 }
             } else {
-                telemetry.progress = telemetry.filesTotal > 0 ? Double(telemetry.filesDone) / Double(telemetry.filesTotal) : 1.0
+                let clampedBytesDone = min(telemetry.bytesDone, telemetry.bytesTotal)
+                let clampedFilesDone = min(telemetry.filesDone, telemetry.filesTotal)
+                let rawFraction: Double
+                if telemetry.bytesTotal > 0 {
+                    rawFraction = min(1.0, max(0.0, Double(clampedBytesDone) / Double(telemetry.bytesTotal)))
+                } else {
+                    rawFraction = telemetry.filesTotal > 0
+                        ? min(1.0, max(0.0, Double(clampedFilesDone) / Double(telemetry.filesTotal)))
+                        : 1.0
+                }
+
+                let copyIncomplete = (clampedFilesDone < telemetry.filesTotal) || (clampedBytesDone < telemetry.bytesTotal)
+                if verifyEnabled {
+                    if copyIncomplete {
+                        telemetry.progress = min(0.899, rawFraction * 0.90)
+                    } else {
+                        telemetry.progress = 0.90
+                    }
+                } else {
+                    if copyIncomplete {
+                        telemetry.progress = min(0.99, rawFraction)
+                    } else {
+                        telemetry.progress = 0.995
+                    }
+                }
+
+                let remainingBytes = max(0, telemetry.bytesTotal - clampedBytesDone)
+                if ioElapsed < 0.6 || phaseBytes <= 0 || effectiveBytesPerSec <= 0 || !copyIncomplete {
+                    telemetry.etaText = "--:--"
+                } else {
+                    let sec = max(1, Int(ceil(Double(remainingBytes) / effectiveBytesPerSec)))
+                    telemetry.etaText = TransferEngine.formatETA(seconds: sec)
+                }
             }
+        }
+
+        private func snapshotLocked() -> TransferTelemetry {
+            var snap = telemetry
+            snap.bytesDone = min(max(0, snap.bytesDone), snap.bytesTotal)
+            snap.filesDone = min(max(0, snap.filesDone), snap.filesTotal)
+            return snap
         }
     }
 
@@ -882,7 +1207,13 @@ final class TransferEngine {
             scheduledEntries = scan.entries.sorted { $0.size > $1.size }
         }
 
-        let aggregator = ProgressAggregator(filesTotal: scan.entries.count, bytesTotal: scan.totalBytes, onProgress: onProgress)
+        let aggregator = ProgressAggregator(
+            filesTotal: scan.entries.count,
+            bytesTotal: scan.totalBytes,
+            verifyEnabled: settings.verifyAfterTransfer && !scan.entries.isEmpty,
+            control: control,
+            onProgress: onProgress
+        )
         var batchError: Error?
         do {
             try executeCopyBatch(
@@ -970,6 +1301,7 @@ final class TransferEngine {
         control: TransferControl,
         aggregator: ProgressAggregator,
         tracker: RollbackTracker? = nil,
+        isRepair: Bool = false,
         onConflict: ((FileConflictInfo) -> FileConflictDecision)? = nil
     ) throws {
         guard !entries.isEmpty else { return }
@@ -1081,7 +1413,9 @@ final class TransferEngine {
                     }
 
                     if !shouldCopy {
-                        aggregator.add(bytes: entry.size, files: 1, currentFile: entry.relativePath)
+                        if !isRepair {
+                            aggregator.addSkipped(bytes: entry.size, files: 1, currentFile: entry.relativePath)
+                        }
                         continue
                     }
 
@@ -1123,9 +1457,15 @@ final class TransferEngine {
                             control: control,
                             tracker: tracker
                         ) { delta in
-                            aggregator.add(bytes: delta, files: 0, currentFile: entry.relativePath)
+                            if !isRepair {
+                                aggregator.add(bytes: delta, files: 0, currentFile: entry.relativePath)
+                            }
                         }
-                        aggregator.add(bytes: 0, files: 1, currentFile: entry.relativePath)
+                        if isRepair {
+                            aggregator.reportRepair(currentFile: entry.relativePath)
+                        } else {
+                            aggregator.add(bytes: 0, files: 1, currentFile: entry.relativePath)
+                        }
                     } catch {
                         workLock.lock()
                         if firstError == nil { firstError = error }
@@ -1425,7 +1765,8 @@ final class TransferEngine {
                 chunkSize: chunkSize,
                 control: control,
                 aggregator: aggregator,
-                tracker: tracker
+                tracker: tracker,
+                isRepair: true
             )
             if control.isCancelled { throw TransferEngineError.cancelled }
             let stillBad = findMissingOrMismatched(
@@ -1476,7 +1817,8 @@ final class TransferEngine {
         bufA: UnsafeMutableRawPointer,
         bufB: UnsafeMutableRawPointer,
         bufSize: Int,
-        control: TransferControl
+        control: TransferControl,
+        onChunk: ((Int64) -> Void)? = nil
     ) -> Bool {
         var st = stat()
         guard Darwin.lstat(targetPath, &st) == 0,
@@ -1519,6 +1861,7 @@ final class TransferEngine {
                 return false
             }
             offset += Int64(chunkLen)
+            onChunk?(Int64(chunkLen))
         }
         return true
     }
@@ -1554,6 +1897,19 @@ final class TransferEngine {
         aggregator: ProgressAggregator
     ) -> [FileEntry] {
         guard !srcEntries.isEmpty else { return [] }
+
+        let verifyBytesTotal = srcEntries.reduce(Int64(0)) { sum, entry in
+            shouldVerifyEntry(
+                entry,
+                isSingleFile: isSingleFile,
+                overwrite: overwrite,
+                dstLookup: dstLookup,
+                singleFilePreexisting: singleFilePreexisting,
+                tolerance: profile.timestampTolerance,
+                control: control
+            ) ? sum + entry.size : sum
+        }
+        aggregator.beginVerification(totalBytes: verifyBytesTotal, totalFiles: srcEntries.count)
 
         let dstIsDirSingle = isSingleFile ? isDirectoryPOSIX(dstRoot) : false
         let lock = NSLock()
@@ -1616,7 +1972,14 @@ final class TransferEngine {
                             bufB: bufB,
                             bufSize: verifyBufSize,
                             control: control
-                        )
+                        ) { chunkBytes in
+                            aggregator.addVerifyProgress(
+                                bytes: chunkBytes,
+                                checkedFiles: -1,
+                                totalFiles: srcEntries.count,
+                                currentFile: entry.relativePath
+                            )
+                        }
                     }
 
                     lock.lock()
@@ -1625,7 +1988,12 @@ final class TransferEngine {
                     if !ok { bad.append(entry) }
                     lock.unlock()
 
-                    aggregator.reportVerifyProgress(checked: c, total: srcEntries.count)
+                    aggregator.addVerifyProgress(
+                        bytes: 0,
+                        checkedFiles: c,
+                        totalFiles: srcEntries.count,
+                        currentFile: entry.relativePath
+                    )
                 }
             }
         }
@@ -1812,7 +2180,13 @@ final class TransferEngine {
         )
         if !control.waitIfPaused() { throw TransferEngineError.cancelled }
         onProgress(TransferTelemetry(filesTotal: scan.entries.count, bytesTotal: scan.totalBytes))
-        let aggregator = ProgressAggregator(filesTotal: scan.entries.count, bytesTotal: scan.totalBytes, onProgress: onProgress)
+        let aggregator = ProgressAggregator(
+            filesTotal: scan.entries.count,
+            bytesTotal: scan.totalBytes,
+            verifyEnabled: false,
+            control: control,
+            onProgress: onProgress
+        )
 
         if !scan.entries.isEmpty {
             let workLock = NSLock()

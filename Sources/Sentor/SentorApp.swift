@@ -9,7 +9,7 @@ struct SentorApp: App {
             ContentView()
         }
         .defaultSize(width: 1120, height: 640)
-        .windowStyle(.titleBar)
+        .windowStyle(.hiddenTitleBar)
     }
 }
 
@@ -32,7 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let win = notification.object as? NSWindow, !(win is NotchPanel), win.canBecomeKey else { return }
             Task { @MainActor in
                 self?.mainWindow = win
-                win.delegate = self
+                self?.configureWindowChrome(win)
             }
         }
 
@@ -42,8 +42,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func attachMainWindowDelegate() {
         if let win = NSApp.windows.first(where: { !($0 is NotchPanel) && $0.canBecomeKey }) {
             mainWindow = win
-            win.delegate = self
+            configureWindowChrome(win)
         }
+    }
+
+    private func configureWindowChrome(_ win: NSWindow) {
+        win.delegate = self
+        win.titleVisibility = .hidden
+        win.titlebarAppearsTransparent = true
+        win.styleMask.insert(.fullSizeContentView)
+        win.isMovableByWindowBackground = true
+        win.initialFirstResponder = nil
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {

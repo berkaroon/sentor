@@ -94,6 +94,7 @@ struct HistoryView: View {
             Spacer()
         }
         .padding(20)
+        .padding(.top, 18)
     }
 }
 
@@ -187,6 +188,7 @@ struct FavoritesView: View {
             Spacer()
         }
         .padding(20)
+        .padding(.top, 18)
     }
 }
 
@@ -239,6 +241,7 @@ struct SettingsDraftView: View {
                 engineSettings
             }
             .padding(20)
+            .padding(.top, 18)
         }
     }
 

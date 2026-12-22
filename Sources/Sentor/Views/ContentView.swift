@@ -76,12 +76,21 @@ struct ContentView: View {
             footerBar
         }
         .background(SentorTheme.canvasCream)
+        .ignoresSafeArea(.container, edges: .top)
         .id(store.settings.themeMode)
         .frame(minWidth: 1080, minHeight: 620)
         .preferredColorScheme(store.settings.themeMode == .oledDark ? .dark : .light)
         .onAppear {
             if draftMode == .diff { store.session.mode = .copy }
             refreshRecentDestinations()
+            DispatchQueue.main.async {
+                NSApp.keyWindow?.makeFirstResponder(nil)
+                NSApp.mainWindow?.makeFirstResponder(nil)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                NSApp.keyWindow?.makeFirstResponder(nil)
+                NSApp.mainWindow?.makeFirstResponder(nil)
+            }
         }
         .onChange(of: store.history.first?.id) { _ in refreshRecentDestinations() }
         .confirmationDialog(startButtonTitle, isPresented: $confirmDestructiveAction, titleVisibility: .visible) {
@@ -122,8 +131,8 @@ struct ContentView: View {
     // MARK: - Sidebar
     private var sidebar: some View {
         VStack(spacing: 0) {
-            // Top spacing matching workspaceBody's 16pt top margin
-            Color.clear.frame(height: 16)
+            // Top spacing clearing traffic lights cleanly
+            Color.clear.frame(height: 38)
 
             // Top line aligned with FROM row's top line
             Rectangle()
@@ -249,8 +258,8 @@ struct ContentView: View {
     private var workspaceBody: some View {
         ScrollView {
             VStack(spacing: 0) {
-                // Top margin matching sidebar's 16pt top spacing
-                Color.clear.frame(height: 16)
+                // Top margin aligned with sidebar's top line
+                Color.clear.frame(height: 38)
 
                 // Top 1px line (aligned with sidebar's 01 Copy top line)
                 Rectangle()
@@ -351,7 +360,7 @@ struct ContentView: View {
         let rightName = (store.compareRightPath as NSString).lastPathComponent
 
         return VStack(spacing: 0) {
-            Color.clear.frame(height: 16)
+            Color.clear.frame(height: 38)
 
             Rectangle().fill(SentorTheme.borderWarm).frame(height: 1)
 
@@ -1022,6 +1031,7 @@ struct ContentView: View {
     private func activeStatus(for mode: TransferMode) -> String {
         if store.isCancelling { return label("İptal ediliyor", "Cancelling") }
         if store.isPaused { return label("Duraklatıldı", "Paused") }
+        if store.activeTelemetry?.isVerifying == true { return label("Doğrulanıyor", "Verifying") }
         switch mode {
         case .copy: return label("Kopyalanıyor", "Copying")
         case .move: return label("Taşınıyor", "Moving")
@@ -1047,10 +1057,14 @@ struct ContentView: View {
                     .help(job.paths)
                     .layoutPriority(1)
                 Spacer(minLength: 6)
-                if let telemetry, !store.isCancelling, !store.isPaused, telemetry.speedMBps > 0 {
-                    Text(String(format: "%.1f MB/s", telemetry.speedMBps))
+                if let telemetry, !store.isCancelling, !store.isPaused {
+                    if telemetry.speedMBps > 0 {
+                        Text(String(format: "%.1f MB/s", telemetry.speedMBps))
+                            .monospacedDigit()
+                    }
                     if telemetry.etaText != "--:--" {
                         Text("\(label("Kalan", "ETA")) \(telemetry.etaText)")
+                            .monospacedDigit()
                     }
                 }
                 if telemetry != nil {
@@ -1168,10 +1182,14 @@ struct SwissPathRow: View {
                     .foregroundColor(SentorTheme.textCharcoal)
                     .lineLimit(1)
 
-                TextField(label, text: $path)
-                    .textFieldStyle(.plain)
-                    .font(SentorTheme.mono(size: 12))
-                    .foregroundColor(SentorTheme.textMuted)
+                if !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Text(path)
+                        .font(SentorTheme.mono(size: 12))
+                        .foregroundColor(SentorTheme.textMuted)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(path)
+                }
             }
 
             Spacer(minLength: 12)
